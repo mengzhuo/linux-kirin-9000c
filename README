@@ -158,6 +158,47 @@ This documentation contains essential requirements about licensing, attribution,
 and the Developer Certificate of Origin that all AI tools must comply with.
 
 
+# W515X (Kirin 9000C) 主线移植 — 当前状态
+========================================================================
+
+华为擎云 W515X (hisilicon,charlotte / Kirin 9000C) 主线内核移植分支。
+工作分支: `w515x/p0-uart-earlycon`; 交付分支: `w515x-v1.0`。
+本项目为本仓库唯一改动; 其余内容为标准 v7.2-rc5 主线。
+
+## 已确认可用 (build323, [RT] 上机验证)
+
+* 12 核启动 (PSCI), GICv3, EFI framebuffer 1920x1080
+* UART ttyHW0 (V500, build204 完整双向 shell)
+* USB 全家 (DWC3 + combophy config-ssc + usb2-phy-t5): 键盘/鼠标/U盘/RTL8153B 网卡
+* SPI V500 / WDT V500 / RTC V500 (SoC RTC 无电池, NTP 自愈) / GPIO hiv500 / PWM / Mailbox hiipcv230 / RNG
+* Alpine initramfs userspace (串口 + tty1 shell, sshd/网络自愈)
+
+## 未解决 (当前问题)
+
+### 1. UFS (0xfa500000) — link 从未 up
+* 固件预配 HCI 引擎但设备域从未初始化; DME 命令区直写被硬件拒绝
+* link 状态: 主线 0xD053=0x102 vs vendor 0x183 (bit7=LINK_UP 未置位)
+* 已穷尽: 引擎使能/HCI 机制命令/MPHY v300 表/vendor pre_change 序列/复位/电压/时钟
+* [RT 2026-08-17] UniPro base = 0xfa400000 (DTS reg[2]); build330 误用
+  0xfa3fd000 (reg[1]) 触发 panic, 已回退。主线 reg[2] 一直正确
+* vendor 工作态完整属性表: drivers/../w515x 仓库
+  vendor-kernel/vendor-20260817-ufs-dump/README.md
+
+### 2. PCIe (0xF8000000) — DBI 全 1, core 未活
+* 门控/复位/PLL/main CRG/sctrl/pmctrl NOC 全对齐 vendor 工作态, DBI 仍全 1
+* 核心未解: pmctrl +0x000/+0x008 (核心电源 OK) 由 LPM3/ATF 在 boot 设置,
+  主线 boot 路径没有 → UEFI 初始化差异
+* 已排除: MCU 固件/SMMU/hvc conduit/SMC 时序/tbu_base
+
+### 3. SDHCI (0xEFB01000) — DTS 仍 disabled
+* clk_sd 父时钟链未开 (HSDT1 CRG), build224 flip 实测 SError panic
+
+## 当前未提交改动说明 (w515x-v1.0)
+* ufs: SKIP_HCE_START quirk — vops init 已完整使能引擎, 框架 stop→start 会重置 (HCS 0x10f→0x8)
+* ufs: soc_init 对齐 vendor (跳过 0x60 设备复位, SPMI buck2 电压探测, SCTRL 时钟, main CRG div/mux)
+* ufs: hce_enable_notify PRE 引擎使能 + dme_link_startup 多路径诊断探测
+* pcie: doorbell 轮询位注释修正 (bit9 SETS 非 CLEARS)
+
 Communication and Support
 =========================
 
