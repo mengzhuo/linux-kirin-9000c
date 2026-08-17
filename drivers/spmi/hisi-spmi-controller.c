@@ -290,6 +290,9 @@ static int spmi_controller_probe(struct platform_device *pdev)
 
 	ret = of_property_read_u32(pdev->dev.of_node, "hisilicon,spmi-channel",
 				   &spmi_controller->channel);
+	if (ret)
+		ret = of_property_read_u32(pdev->dev.of_node, "spmi-channel",
+					   &spmi_controller->channel);
 	if (ret) {
 		dev_err(&pdev->dev, "can not get channel\n");
 		return -ENODEV;
@@ -316,6 +319,9 @@ static int spmi_controller_probe(struct platform_device *pdev)
 static const struct of_device_id spmi_controller_match_table[] = {
 	{
 		.compatible = "hisilicon,kirin970-spmi-controller",
+	},
+	{
+		.compatible = "hisilicon,spmi-controller",
 	},
 	{}
 };
