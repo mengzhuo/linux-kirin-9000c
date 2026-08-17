@@ -398,6 +398,15 @@ config GPIO_HISI
 	  This GPIO controller supports double-edge interrupt and multi-core
 	  concurrent access.
 
+config GPIO_HIV500
+	tristate "HiSilicon HIV500 GPIO controller"
+	depends on ARM64 || COMPILE_TEST
+	select GPIOLIB_IRQCHIP
+	help
+	  Say Y or M here to build support for the HiSilicon HIV500 GPIO
+	  controller found on Kirin 9000C. Supports 32 pins per bank with
+	  per-pin IRQ type configuration and chained IRQ handling.
+
 config GPIO_HLWD
 	tristate "Nintendo Wii (Hollywood) GPIO"
 	depends on OF
