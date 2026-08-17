@@ -1423,6 +1423,7 @@ static void __init do_initcalls(void)
 		/* Parser modifies command_line, restore it each time */
 		strcpy(command_line, saved_command_line);
 		do_initcall_level(level, command_line);
+		pr_emerg("=== initcall level %d done ===\n", level);
 	}
 
 	kfree(command_line);

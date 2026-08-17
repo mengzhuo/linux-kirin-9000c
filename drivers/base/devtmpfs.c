@@ -413,6 +413,8 @@ static noinline int __init devtmpfs_setup(void *p)
 {
 	int err;
 
+	pr_emerg("devtmpfs_setup: entering\n");
+
 	err = ksys_unshare(CLONE_NEWNS);
 	if (err)
 		goto out;
@@ -421,6 +423,7 @@ static noinline int __init devtmpfs_setup(void *p)
 		goto out;
 	init_chdir("/.."); /* will traverse into overmounted root */
 	init_chroot(".");
+	pr_emerg("devtmpfs_setup: done\n");
 out:
 	*(int *)p = err;
 	return err;
@@ -481,6 +484,7 @@ int __init devtmpfs_init(void)
 		pr_err("unable to create devtmpfs %ld\n", PTR_ERR(mnt));
 		return PTR_ERR(mnt);
 	}
+	pr_emerg("devtmpfs: vfs_kern_mount ok\n");
 
 	err = devtmpfs_configure_context();
 	if (err) {
@@ -495,8 +499,11 @@ int __init devtmpfs_init(void)
 	}
 
 	thread = kthread_run(devtmpfsd, &err, "kdevtmpfs");
+	pr_emerg("devtmpfs: kthread_run=%px err=%d\n", thread, err);
 	if (!IS_ERR(thread)) {
+		pr_emerg("devtmpfs: waiting for setup_done...\n");
 		wait_for_completion(&setup_done);
+		pr_emerg("devtmpfs: setup_done complete, err=%d\n", err);
 	} else {
 		err = PTR_ERR(thread);
 		thread = NULL;
