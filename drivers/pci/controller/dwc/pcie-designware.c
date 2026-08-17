@@ -947,6 +947,12 @@ void dw_pcie_iatu_detect(struct dw_pcie *pci)
 	u32 val, min, dir;
 	u64 max;
 
+	/* Glue drivers that preset num_ob_windows (e.g. kirin9000c: iATU
+	 * regs only map after link-up; detect reads all-FF pre-link) skip
+	 * the readback-based detection. Default 0 keeps old behavior. */
+	if (pci->num_ob_windows || pci->num_ib_windows)
+		return;
+
 	val = dw_pcie_readl_dbi(pci, PCIE_ATU_VIEWPORT);
 	if (val == 0xFFFFFFFF) {
 		dw_pcie_cap_set(pci, IATU_UNROLL);

@@ -864,6 +864,7 @@
 		#address-cells = <3>;
 		#size-cells = <2>;
 		device_type = "pci";
+		reset-gpio = <&gpio1 14 0>;
 		ranges = <0x2000000 0x0 0xf8500000 0x0 0xf8500000 0x0 0x1d00000>;
 		bus-range = <0x0 0xff>;
 		#interrupt-cells = <1>;
@@ -873,6 +874,7 @@
 				<0x0 0x0 0x0 0x3 &gic 0 0x5f 4>,
 				<0x0 0x0 0x0 0x4 &gic 0 0x60 4>;
 		num-lanes = <1>;
+		max-link-speed = <3>;
 		eq_preset = <4>;
 		lim_speed = <3>;
 		chip_type = <2>;
@@ -1017,5 +1019,39 @@
 		#pinctrl-cells = <1>;
 		pinctrl-single,register-width = <32>;
 		pinctrl-single,function-mask = <0x07>;
+	};
+
+	/* [build383] GPIO1 (0xFF806000) — vendor gpio@ff806000. Needed so
+	 * the PCIe PERST (pin14, gpio-46/pcie_reset) can be driven via the
+	 * GPIO API (gpio_direction_output), which routes through gpio-ranges
+	 * to pinctrl to mux pin14 as GPIO. Manual ioremap writes failed
+	 * (pin14 mux not configured). gpio-ranges from vendor DT. */
+	gpio1: gpio@ff806000 {
+		compatible = "arm,hiv500";
+		reg = <0 0xff806000 0 0x1000>;
+		interrupts = <0 0x23b 4>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pinctrl 1 1 17>, <&pinctrl 20 18 12>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		status = "okay";
+	};
+
+	/*
+	 * HSDT0 SMMUv3 (vendor DT). Disabled: the vendor driver runs a
+	 * custom TCU power sequence (tcu_pw_reg + FFA tcu_clk_req) that
+	 * the mainline arm-smmu-v3 driver does not understand — its probe
+	 * writes CR0 before TCU power, so the CMDQ never advances
+	 * (CMD_SYNC timeout). The PCIe driver performs the full vendor
+	 * sequence (CR0 off -> tcu_pw -> FFA clk_req -> CR0 on) itself.
+	 */
+	smmuv3_hsdt0: smmuv3@ee200000 {
+		compatible = "arm,smmu-v3";
+		#iommu-cells = <1>;
+		reg = <0 0xee200000 0 0x60000>;
+		interrupts = <0 0x74 4>;
+		interrupt-names = "combined";
+		status = "disabled";
 	};
 };
