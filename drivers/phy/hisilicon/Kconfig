@@ -52,6 +52,26 @@ config PHY_HISTB_COMBPHY
 	  Enable this to support the HISILICON STB SoCs COMBPHY.
 	  If unsure, say N.
 
+config PHY_CHARLOTTE_COMBPHY
+	tristate "Kirin 9000C Charlotte COMBPHY support"
+	depends on ARCH_HISI && ARM64 || COMPILE_TEST
+	select GENERIC_PHY
+	help
+	  Enable this to support the HiSilicon Kirin 9000C (Charlotte)
+	  combined PHY for USB3/PCIe. This is a minimal stub that assumes
+	  firmware pre-initialized the PHY.
+	  If unsure, say N.
+
+config PHY_HISI_USB2_T5
+	tristate "HiSilicon Kirin 9000C USB2 PHY (t5) support"
+	depends on ARCH_HISI && ARM64 || COMPILE_TEST
+	select GENERIC_PHY
+	help
+	  Enable this to support the HiSilicon Kirin 9000C (Charlotte)
+	  USB2 PHY. Minimal driver: releases hsdt1crg reset so USB2
+	  (keyboard/mouse LS/FS/HS) can enumerate.
+	  If unsure, say N.
+
 config PHY_HISI_INNO_USB2
 	tristate "HiSilicon INNO USB2 PHY support"
 	depends on ARCH_HISI || COMPILE_TEST
