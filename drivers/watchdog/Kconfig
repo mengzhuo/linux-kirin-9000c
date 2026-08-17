@@ -436,6 +436,17 @@ config ARM_SP805_WATCHDOG
 	  ARM Primecell SP805 Watchdog timer. This will reboot your system when
 	  the timeout is reached.
 
+config HISI_WDTV500
+	tristate "HiSilicon V500 Watchdog Timer"
+	depends on ARM64 || COMPILE_TEST
+	select WATCHDOG_CORE
+	help
+	  HiSilicon V500 Watchdog Timer (WDTv500) found on Kirin 9000C SoCs.
+	  Vendor-private register layout (unlock@0x0/ctrl@0x4/load@0xC),
+	  NOT SP805-compatible. See reverse-kernel-report for details.
+	  To compile this driver as a module, choose M here: the
+	  module will be called wdtv500.
+
 config ARM_SBSA_WATCHDOG
 	tristate "ARM SBSA Generic Watchdog"
 	depends on ARM64

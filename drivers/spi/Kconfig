@@ -1334,6 +1334,15 @@ config SPI_AMD
 	help
 	  Enables SPI controller driver for AMD SoC.
 
+config SPI_V500
+	tristate "HiSilicon V500 SPI controller"
+	depends on OF
+	depends on HAS_IOMEM
+	help
+	  SPI master driver for the HiSilicon V500 SPI controller found
+	  on Kirin 9000C SoCs.  PIO mode only; DMA support can be added
+	  later.
+
 #
 # Add new SPI master controllers in alphabetical order above this line
 #
