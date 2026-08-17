@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Huawei Qingyun W515X board (Kirin 9000C / Charlotte)
+ */
+
+/dts-v1/;
+
+#include "kirin9000c.dtsi"
+
+/ {
+	model = "Huawei Qingyun W515X";
+	compatible = "hisilicon,charlotte";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x2 0x0>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		pcie0_mcore: pcie0-mcore@fa300000 {
+			reg = <0 0xfa300000 0 0x10000>;
+			no-map;
+		};
+
+		pcie1_mcore: pcie1-mcore@fa310000 {
+			reg = <0 0xfa310000 0 0x10000>;
+			no-map;
+		};
+	};
+
+	pcie_kport {
+		rc_num = <2>;
+	};
+};
