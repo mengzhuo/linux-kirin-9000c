@@ -177,6 +177,17 @@ config HI3660_MBOX
 	  between application processors and other processors/MCU/DSP. Select
 	  Y here if you want to use Hi3660 mailbox controller.
 
+config HISILICON_HIIPCV230_MBOX
+	tristate "HiSilicon HiIPCV230 Mailbox"
+	depends on (ARCH_HISI || COMPILE_TEST)
+	depends on OF
+	default ARCH_HISI
+	help
+	  Mailbox controller driver for the HiSilicon HiIPCV230 IPC block
+	  found on Kirin 9000C and similar SoCs. Channels are described as
+	  child nodes in the device tree. Say Y here if you want to use the
+	  HiIPCV230 mailbox controller.
+
 config HI6220_MBOX
 	tristate "Hi6220 Mailbox" if EXPERT
 	depends on (ARCH_HISI || COMPILE_TEST)
