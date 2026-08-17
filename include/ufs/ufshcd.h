@@ -433,6 +433,7 @@ struct ufs_hba_variant_ops {
 				     enum ufs_notify_change_status);
 	int	(*link_startup_notify)(struct ufs_hba *,
 				       enum ufs_notify_change_status);
+	int	(*dme_link_startup)(struct ufs_hba *);
 	int	(*negotiate_pwr_mode)(struct ufs_hba *hba,
 				      const struct ufs_pa_layer_attr *desired_pwr_mode,
 				      struct ufs_pa_layer_attr *final_params);
@@ -695,6 +696,14 @@ enum ufshcd_quirks {
 	 * enabled via HCE register.
 	 */
 	UFSHCI_QUIRK_BROKEN_HCE				= 1 << 8,
+
+	/*
+	 * [RT] Kirin 9000C hufs: vops init (soc_init) fully enables the
+	 * engine (HCS 0x10f, HCE=1, UTRL/UTMRL base programmed). The
+	 * framework's stop→start HCE sequence resets the engine (HCS →
+	 * 0x8, UCRDY lost). Skip ufshcd_hba_execute_hce entirely.
+	 */
+	UFSHCI_QUIRK_SKIP_HCE_START			= 1 << 9,
 
 	/*
 	 * This quirk needs to be enabled if the host controller regards

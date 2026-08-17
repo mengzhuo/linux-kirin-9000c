@@ -4138,6 +4138,10 @@ static int ufshcd_dme_link_startup(struct ufs_hba *hba)
 	};
 	int ret;
 
+	/* Some controllers (hufs) need direct UniPro access for link startup */
+	if (hba->vops && hba->vops->dme_link_startup)
+		return hba->vops->dme_link_startup(hba);
+
 	ret = ufshcd_send_uic_cmd(hba, &uic_cmd);
 	if (ret)
 		dev_dbg(hba->dev,
@@ -5068,6 +5072,18 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
 	int retry;
 
+	/*
+	 * [RT] Kirin 9000C hufs: the vops init (soc_init) fully enabled
+	 * the engine — HCS 0x10f (UCRDY+UTRLRDY+UTMRLRDY), HCE=1, UTRL/
+	 * UTMRL base programmed. The standard stop→start sequence here
+	 * resets the engine (HCS → 0x8, verified W515X build315x). Skip
+	 * the whole loop for this quirk.
+	 */
+	if (hba->quirks & UFSHCI_QUIRK_SKIP_HCE_START) {
+		/* engine fully enabled by vops init; skip stop→start */
+		goto hce_ok;
+	}
+
 	for (retry = 3; retry > 0; retry--) {
 		if (ufshcd_is_hba_active(hba))
 			/* change controller state to "reset state" */
@@ -5104,6 +5120,7 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	if (!retry)
 		return -EIO;
 
+hce_ok:
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 

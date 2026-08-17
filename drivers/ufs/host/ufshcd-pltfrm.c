@@ -497,11 +497,15 @@ int ufshcd_pltfrm_init(struct platform_device *pdev,
 	int irq, err;
 	struct device *dev = &pdev->dev;
 
+	u32 core_irq_idx = 0;
+
 	mmio_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mmio_base))
 		return PTR_ERR(mmio_base);
 
-	irq = platform_get_irq(pdev, 0);
+	of_property_read_u32(dev->of_node, "core0-interrupt-index",
+			     &core_irq_idx);
+	irq = platform_get_irq(pdev, core_irq_idx);
 	if (irq < 0)
 		return irq;
 
