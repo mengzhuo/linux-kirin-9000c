@@ -9,6 +9,13 @@
 	#size-cells = <2>;
 	interrupt-parent = <&gic>;
 
+	/* [build391] PMIC RTC (persistent) as rtc0 for hctosys;
+	 * SoC RTC (volatile power-on counter) demoted to rtc1. */
+	aliases {
+		rtc0 = &pmic_rtc;
+		rtc1 = &soc_rtc;
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -631,12 +638,24 @@
 	/* SPMI controller */
 	spmi@fb210000 {
 		compatible = "hisilicon,spmi-controller";
-		#address-cells = <1>;
+		#address-cells = <2>;
 		#size-cells = <0>;
 		reg = <0 0xfb210000 0 0x1000>;
 		spmi-channel = <2>;
 		spmi-nr = <0>;
 		status = "okay";
+
+		/* [build391] PMIC RTC (battery-backed, vendor rtc-spmi node):
+		 * SPMI usid 9 (vendor pmic@0 slave_id=<0x09> — node name's
+		 * @0 is NOT the usid!), register base 0x6000. The SoC RTC
+		 * at fb20c000 is a volatile power-on counter — only the
+		 * PMIC RTC persists across power-off.
+		 * reg = <usid SPMI_USID>: spmi core reads TWO cells. */
+		pmic_rtc: rtc@9 {
+			compatible = "rtc-spmi";
+			reg = <0x9 0x0>;
+			pmic-rtc-base = <0x6000>;
+		};
 	};
 
 	spmi@fb248000 {
