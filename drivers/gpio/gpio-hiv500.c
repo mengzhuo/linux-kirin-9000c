@@ -28,6 +28,7 @@
 #define HIV500_GPIO_MAX_PINS	32
 #define HIV500_GPIO_DIR_DATA_LO	0x04
 #define HIV500_GPIO_DIR_DATA_HI	0x10
+#define HIV500_GPIO_SOURCE_DATA	0x0DC
 #define HIV500_GPIO_IRQ_MASK	0x88
 #define HIV500_GPIO_IRQ_ACK	0xA8
 #define HIV500_GPIO_IRQ_STATUS	0xB0
@@ -51,27 +52,22 @@ static inline u32 hiv500_pin_cfg_off(unsigned int pin)
 static int hiv500_gpio_get_direction(struct gpio_chip *gc, unsigned int pin)
 {
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
-	u32 off = pin < 16 ? HIV500_GPIO_DIR_DATA_LO : HIV500_GPIO_DIR_DATA_HI;
-	u32 bit = pin < 16 ? pin : pin - 16;
 	u32 val;
 
-	val = readl(priv->base + off);
-	return !(val & BIT(bit));
+	/* [build399] official Hi36C0 hiv500_get_direction: read per-pin cfg
+	 * 0x08+pin*4, return !(bit4). bit4=1 → output, bit4=0 → input. */
+	val = readl(priv->base + hiv500_pin_cfg_off(pin));
+	return !(val & BIT(4));
 }
 
 static int hiv500_gpio_direction_input(struct gpio_chip *gc, unsigned int pin)
 {
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
-	u32 off = pin < 16 ? HIV500_GPIO_DIR_DATA_LO : HIV500_GPIO_DIR_DATA_HI;
-	u32 bit = pin < 16 ? pin : pin - 16;
 	unsigned long flags;
-	u32 val;
 
+	/* [build399] official hiv500_direction_input: write 0x08+pin*4 =
+	 * BIT(20) (HW_SW_SEL_MASK = HW-controlled input). */
 	raw_spin_lock_irqsave(&priv->lock, flags);
-	val = readl(priv->base + off);
-	val &= ~BIT(bit);
-	writel(val, priv->base + off);
-
 	writel(0x00100000, priv->base + hiv500_pin_cfg_off(pin));
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
 
@@ -82,19 +78,22 @@ static int hiv500_gpio_direction_output(struct gpio_chip *gc,
 				       unsigned int pin, int value)
 {
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
-	u32 off = pin < 16 ? HIV500_GPIO_DIR_DATA_LO : HIV500_GPIO_DIR_DATA_HI;
-	u32 bit = pin < 16 ? pin : pin - 16;
 	unsigned long flags;
-	u32 val;
+	u32 data;
 
+	/* [build399] official hiv500_direction_output: write 0x04 =
+	 * BIT(pin+16) | (value<<pin) (dir high16 + data low16), then
+	 * 0x08+pin*4 = (0x00010001 << 4) = 0x00100010 (HW_SW_SEL bit4 +
+	 * HW_SW_SEL_MASK bit20 = SW-controlled output). */
+	data = (value ? BIT(pin) : 0) | BIT(pin + 16);
 	raw_spin_lock_irqsave(&priv->lock, flags);
-	val = readl(priv->base + off);
-	if (value)
-		val |= BIT(bit);
-	else
-		val &= ~BIT(bit);
-	writel(val, priv->base + off);
+	writel(data, priv->base + HIV500_GPIO_DIR_DATA_LO);
+	writel(0x00100010, priv->base + hiv500_pin_cfg_off(pin));
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
+
+	if (pin == 14)
+		pr_info("hiv500 dir_out pin14: +0x04=%08x +0x40=%08x\n",
+			readl(priv->base + 0x04), readl(priv->base + 0x40));
 
 	return 0;
 }
@@ -102,29 +101,29 @@ static int hiv500_gpio_direction_output(struct gpio_chip *gc,
 static int hiv500_gpio_get(struct gpio_chip *gc, unsigned int pin)
 {
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
-	u32 val;
 
-	val = readl(priv->base + hiv500_pin_cfg_off(pin));
-	val ^= HIV500_INPUT_XOR_POLARITY;
-	return !!(val & BIT(4));
+	/* [build399] official hiv500_get_value: read SOURCE_DATA 0x0DC. */
+	return !!(readl(priv->base + HIV500_GPIO_SOURCE_DATA) & BIT(pin));
 }
 
 static int hiv500_gpio_set(struct gpio_chip *gc, unsigned int pin, int value)
 {
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
-	u32 off = pin < 16 ? HIV500_GPIO_DIR_DATA_LO : HIV500_GPIO_DIR_DATA_HI;
-	u32 bit = pin < 16 ? pin : pin - 16;
 	unsigned long flags;
-	u32 val;
+	u32 data;
 
+	/* [build399] official hiv500_set_value: write 0x04 = BIT(pin+16) |
+	 * (value<<pin) (direction + data, 0xA8 is GPIOIC IRQ clear not a
+	 * data register — old code wrote 0xA8 and probe 0xffffffff). */
+	data = (value ? BIT(pin) : 0) | BIT(pin + 16);
 	raw_spin_lock_irqsave(&priv->lock, flags);
-	val = readl(priv->base + off);
-	if (value)
-		val |= BIT(bit);
-	else
-		val &= ~BIT(bit);
-	writel(val, priv->base + off);
+	writel(data, priv->base + HIV500_GPIO_DIR_DATA_LO);
 	raw_spin_unlock_irqrestore(&priv->lock, flags);
+
+	if (pin == 14)
+		pr_info("hiv500 set pin14=%d: +0x04=%08x +0x40=%08x\n",
+			value, readl(priv->base + 0x04),
+			readl(priv->base + 0x40));
 
 	return 0;
 }
@@ -134,6 +133,7 @@ static void hiv500_irq_ack(struct irq_data *d)
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
 	struct hiv500_gpio *priv = gpiochip_get_data(gc);
 
+	/* [build399] official: GPIOIC 0xA8 = IRQ clear (write 1). */
 	writel(BIT(irqd_to_hwirq(d)), priv->base + HIV500_GPIO_IRQ_ACK);
 }
 
@@ -243,6 +243,7 @@ static int hiv500_gpio_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct hiv500_gpio *priv;
 	struct gpio_irq_chip *girq;
+	struct resource *res;
 	u32 ngpios;
 	int irq;
 	int ret;
@@ -273,9 +274,11 @@ static int hiv500_gpio_probe(struct platform_device *pdev)
 	priv->gc.direction_output = hiv500_gpio_direction_output;
 	priv->gc.get = hiv500_gpio_get;
 	priv->gc.set = hiv500_gpio_set;
+	priv->gc.request = gpiochip_generic_request;
 
-	writel(0xffffffff, priv->base + HIV500_GPIO_IRQ_ACK);
-	writel(0xffffffff, priv->base + HIV500_GPIO_IRQ_MASK);
+	/* [build389] no 0xffffffff writes to 0xA8/0x88 — vendor
+	 * hiv500_set_value writes 0xA8 (data reg) and 0x88 is not a
+	 * mask. Old probe forced every pin high via 0xA8=0xffffffff. */
 
 	irq = platform_get_irq_optional(pdev, 0);
 	if (irq > 0) {
@@ -296,6 +299,19 @@ static int hiv500_gpio_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(dev, "failed to add gpiochip: %d\n", ret);
 		return ret;
+	}
+
+	/* [build386] dump gpio1 regs to pin down DIR/DATA semantics:
+	 * build384/385 could not drive PERST pin14 (0x04/0x40 writes
+	 * never stuck). Values here + PCIe probe prints decide which
+	 * of +0x00/+0x04 is the real direction/data register. */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (res && res->start == 0xff806000UL) {
+		dev_info(dev, "regs: +0x00=%08x +0x04=%08x +0x08=%08x +0x40=%08x +0x44=%08x +0x88=%08x +0xb0=%08x\n",
+			 readl(priv->base + 0x00), readl(priv->base + 0x04),
+			 readl(priv->base + 0x08), readl(priv->base + 0x40),
+			 readl(priv->base + 0x44), readl(priv->base + 0x88),
+			 readl(priv->base + 0xb0));
 	}
 
 	return 0;

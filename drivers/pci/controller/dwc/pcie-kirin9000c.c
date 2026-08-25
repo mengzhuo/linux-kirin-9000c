@@ -795,11 +795,11 @@ static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
 			      0xc3002700, 0, 0, 0, 0, &res); /* tbu_bypass, rc_id=0 */
 		dev_info(dev, "tbu_bypass FFA: a0=0x%lx\n", res.a0);
-		/* tcuctl op0 fn 0xc3001e00, arg=tbu_id=3 (vendor pcie_turn_on
-		 * [port+799]!=0 branch — mark HSDT0 TCU NS-accessible) */
-		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3001e00, 3, 0, 0, 0, &res);
-		dev_info(dev, "tcuctl FFA: a0=0x%lx\n", res.a0);
+		/* [build390] tcuctl(0xc3001e00) REMOVED: 9000S pcie-jun.c
+		 * is_smmu_bypass()=true here (vendor cfg MM_IOMMU_DMA=y but
+		 * W515X DTS has no iommus prop) -> vendor calls ONLY
+		 * mem_unsec + tbu_bypass. tcuctl is the connect-mode branch
+		 * and fights the bypass. */
 	}
 	usleep_range(100, 200);
 
@@ -954,6 +954,34 @@ static void kirin9000c_pcie_post_init(struct dw_pcie_rp *pp)
 
 	kirin9000c_pcie_setup_outbound_atu(pci);
 	kirin9000c_pcie_setup_inbound_atu(pci);
+
+	/* [build382] post-scan diagnostic: ahci probe reads BAR all-FF
+	 * (Controller reset failed). Verify config WRITE reaches the
+	 * device (BAR0 writeback) and test MMIO via region 0 (MEM). */
+	{
+		void __iomem *cfg = pp->va_cfg0_base;
+		u32 bar;
+
+		if (cfg) {
+			dev_info(pci->dev, "post cfg rd +0x00 = 0x%08x\n",
+				 readl(cfg + 0x00));
+			writel(0xf9500000, cfg + 0x10);
+			dmb(oshst);
+			bar = readl(cfg + 0x10);
+			dev_info(pci->dev, "post cfg BAR0 writeback: 0x%08x\n",
+				 bar);
+			{
+				void __iomem *mm =
+					ioremap(0xf9500000, 0x1000);
+
+				if (mm) {
+					dev_info(pci->dev, "post MMIO 0xf9500000: +0x00=0x%08x +0x04=0x%08x\n",
+						 readl(mm), readl(mm + 0x04));
+					iounmap(mm);
+				}
+			}
+		}
+	}
 }
 
 /*
@@ -969,6 +997,27 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 	int ret;
 
 	dev_info(dev, "turn_on: clk + reset + phy + refclk + noc (vendor order)\n");
+
+	/* 0a. [build388] pin14 (PERST) pad config — vendor gpio014_pmx_func
+	 * pad=<0x38 0x00> (pad reg 0xff801838 = 0). GPIO data/dir writes
+	 * (0x00/0x04/0x40) all stuck on build384-387 while IRQ regs (0x88)
+	 * wrote fine — pad unlock is the remaining suspect for why pin14
+	 * output never drives. Read-modify-write only if value differs. */
+	{
+		void __iomem *pad = ioremap(0xff801800, 0x1000);
+		u32 p14;
+
+		if (pad) {
+			p14 = readl(pad + 0x38);
+			dev_info(dev, "GPIO pad pin14 (0xff801838) = 0x%08x\n", p14);
+			if (p14 != 0x00) {
+				writel(0x00, pad + 0x38);
+				dev_info(dev, "GPIO pad pin14 write 0x00 -> 0x%08x\n",
+					 readl(pad + 0x38));
+			}
+			iounmap(pad);
+		}
+	}
 
 	/* 0. board power rail FIRST — [build266] W515X desktop needs GPIO
 	 * powered before ANY poke (phone firmware pre-powers; desktop UEFI
@@ -1294,7 +1343,7 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 	 * DBI read. build350 (working) does dbi_ep_splt after TBU. */
 	/* (see step 19c below) */
 
-	/* 19. SMMU init: mem_unsec + tbu_bypass + tcuctl (FFA, verified) */
+	/* 19. SMMU init: mem_unsec + tbu_bypass ONLY (bypass path, see 19b) */
 	{
 		struct arm_smccc_res res;
 
@@ -1302,9 +1351,7 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 			      0xc3002702, 0, 0, 0, 0, &res);
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
 			      0xc3002700, 0, 0, 0, 0, &res);
-		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3001e00, 3, 0, 0, 0, &res);
-		dev_info(dev, "SMMU FFA: mem_unsec/tbu_bypass/tcuctl done\n");
+		dev_info(dev, "SMMU FFA: mem_unsec/tbu_bypass done (bypass)\n");
 	}
 
 	/* 19a. vendor turn_on step 25: apb_phy+0x9c |= 0x400, then NOC
@@ -1332,82 +1379,20 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		kirin9000c_apb_phy_writel(kpcie, pv & ~1u, 0x78);
 	}
 
-	/* 19b. TCU power + TBU connect — [build294 anchor] tbu handshake
-	 * 0x16161502 alive, DBI reads real vendor ID. Vendor sequence:
-	 * TCU pw(0x30000/0x30004) -> clk_req FFA -> CR0=0x8 -> hsdt_sysctrl
-	 * +0x610/+0x614 |= 0x01000e00 -> tbu_base |= 0x400f01, poll ack. */
+	/* 19b. [build390] W515X = SMMU BYPASS path: 9000S pcie-jun.c
+	 * is_smmu_bypass() = !(CONFIG_MM_IOMMU_DMA && dts iommus) = true
+	 * (vendor cfg has MM_IOMMU_DMA=y, W515X DTS has no iommus prop).
+	 * Vendor does mem_unsec + tbu_bypass FFA and NOTHING else — no
+	 * tcuctl, no TCU power, no TBU EN_REQ handshake. The old connect
+	 * block here left the TBU half-connected ("TBU connect: +0x04=0x0
+	 * after 101" = EN_ACK never set) -> endpoint DMA/MSI dropped ->
+	 * AHCI IDENTIFY timeout. Bypass mode: no TBU/TCU writes at all. */
 	{
-		void __iomem *smmu = ioremap(0xEE200000, 0x40000);
-		void __iomem *hssc = ioremap(0xEE264000, 0x1000);
 		void __iomem *tbu = ioremap(0xEE080000, 0x2000);
 
-		if (smmu) {
-			u32 tpw0, tpw1, cr0, i;
-			struct arm_smccc_res res;
-
-			/* [build362] vendor TCU power (9000S arm_smmu_tcu_init +
-			 * 9000C DTS tcu_pw_reg=<0x30000 0x30004>, tcu_clk_req=
-			 * <0x1 0x10>, tcu_pw_cfg=<0xffffffff 0xffffffff>):
-			 * step-wise: clk_gate_req(0x1) -> poll ack(0x30004 bit4),
-			 * then pw_stat_req(0xffffffff) -> poll ack(all bits).
-			 * Old code wrote whole 0xffffffff with no ack poll. */
-			tpw0 = readl(smmu + 0x30000);
-			tpw1 = readl(smmu + 0x30004);
-			writel(tpw0 | 0x1, smmu + 0x30000);	/* clk_gate_req */
-			for (i = 0; i < 1000; i++) {
-				if (readl(smmu + 0x30004) & 0x10)
-					break;
-				udelay(10);
-			}
-			writel(0xffffffff, smmu + 0x30000);	/* pw_stat_req */
-			/* [build370] build350 wrote BOTH tcu_pw_reg[0] AND [1]
-			 * (0x30000 AND 0x30004) = 0xffffffff; build362 step-wise
-			 * only wrote +0x30000. Vendor arm_smmu_tcu_poweron:
-			 * tcu_pw_reg[1] |= 0xffffffff too. */
-			writel(0xffffffff, smmu + 0x30004);	/* pw_stat_req[1] */
-			for (i = 0; i < 1000; i++) {
-				/* tcu_pw_cfg=<0xffffffff 0xffffffff>: ack = all bits */
-				if ((readl(smmu + 0x30004) & 0xffffffff) == 0xffffffff)
-					break;
-				udelay(10);
-			}
-			dmb(oshst);
-			arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-				      0xc3001e05, 3, 0, 0, 0, &res);
-			usleep_range(1000, 2000);
-			writel(0x8, smmu + 0x20);	/* CR0 = ENABLE */
-			dmb(oshst);
-			for (i = 0; i < 1000; i++) {
-				cr0 = readl(smmu + 0x24); /* CR0ACK */
-				if (cr0 & 0x8)
-					break;
-				udelay(10);
-			}
-			dev_info(dev, "TCU seq: pw0 0x%08x->0x%08x clk_req a0=0x%lx CR0ACK=0x%08x(%d)\n",
-				 tpw0, readl(smmu + 0x30000), res.a0, cr0, i);
-			iounmap(smmu);
-		}
-		if (hssc) {
-			writel(readl(hssc + 0x610) | 0x01000e00, hssc + 0x610);
-			writel(readl(hssc + 0x614) | 0x01000e00, hssc + 0x614);
-			dmb(oshst);
-			iounmap(hssc);
-		}
 		if (tbu) {
-			u32 tv, hv = 0;
-			int hi;
-
-			tv = readl(tbu);
-			writel((tv & 0xffff00ff) | 0x400f01, tbu);
-			dmb(oshst);
-			for (hi = 0; hi < 101; hi++) {
-				hv = readl(tbu + 4);
-				if (hv & BIT(0))
-					break;
-				udelay(5);
-			}
-			dev_info(dev, "TBU connect: +0x00=0x%08x +0x04=0x%08x after %d\n",
-				 readl(tbu), hv, hi);
+			dev_info(dev, "TBU bypass (read-only): +0x00=0x%08x +0x04=0x%08x\n",
+				 readl(tbu), readl(tbu + 4));
 			iounmap(tbu);
 		}
 	}
@@ -1452,6 +1437,49 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		kirin9000c_dbi_enable(kpcie, false);
 		kpcie->dbi_sb_read = false;
 	}
+	/* [build413] manual config ATU — vendor -38 unroll region 0 lives at
+	 * DBI+0x300100 (dw_pcie_prog_outbound_atu unroll path: w22 =
+	 * (index<<9)|0x100, CR1@w22+0x0 = type|bus<<20, CR2@w22+0x4 =
+	 * 0xc0080000|type<<8, LIMIT@w22+0x14, TGT@w22+0x18). build412 used
+	 * 0x300000 (0x100 off) and 0x80000000 CR2 — wrong. */
+	{
+		void __iomem *dbi = pci->dbi_base;
+		u32 atu = 0x300000 + 0x100;	/* unroll region 0 */
+		u32 type = 0x04;	/* PCIE_TLP_TYPE_CFG0_RDWR */
+		u64 src = 0xf8400000ULL;
+		u32 size = 0x2000;
+
+		kirin9000c_write_dbi(pci, dbi, atu + 0x00, 4, type | (0 << 20));
+		kirin9000c_write_dbi(pci, dbi, atu + 0x04, 4, 0xc0080000 | (type << 8));
+		kirin9000c_write_dbi(pci, dbi, atu + 0x08, 4, lower_32_bits(src));
+		kirin9000c_write_dbi(pci, dbi, atu + 0x0c, 4, upper_32_bits(src));
+		kirin9000c_write_dbi(pci, dbi, atu + 0x14, 4, lower_32_bits(src + size - 1));
+		kirin9000c_write_dbi(pci, dbi, atu + 0x18, 4, 0);
+		kirin9000c_write_dbi(pci, dbi, atu + 0x1c, 4, 0);
+		dev_info(dev, "ATU cfg0 @0x%x CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
+			 atu,
+			 kirin9000c_read_dbi(pci, dbi, atu + 0x00, 4),
+			 kirin9000c_read_dbi(pci, dbi, atu + 0x04, 4),
+			 kirin9000c_read_dbi(pci, dbi, atu + 0x08, 4),
+			 kirin9000c_read_dbi(pci, dbi, atu + 0x14, 4),
+			 kirin9000c_read_dbi(pci, dbi, atu + 0x18, 4));
+		/* [build407] IOB_TX_ECAM config-domain enable (Hi36C0
+		 * hi_pcie_ctrl_rc.c:646-667: AP_IOB_TX_REG=0 + IOB_TX_ECAM
+		 * CTRL0@0x600/CTRL1@0x604/ADDR@0x608). W515X firmware is
+		 * pcie-kport (no IOB code in 9000S) but desktop may need
+		 * the IOB ECAM window; try it on the APB base. */
+		/* [build418] IOB_TX_ECAM write DISABLED — prime suspect for
+		 * killing DBI: build416/417 show DBI live at ATU cfg0 (7.84)
+		 * and all-FF at LNKCTL2 cur (8.05). W515X is pcie-kport (no
+		 * IOB in 9000S src); writing APB+0x600 hits a non-IOB
+		 * register and may switch the DBI domain. */
+		/* [build419] ECAM direct read (0xf8400000, link-up NOT yet
+		 * achieved) DISABLED — next suspect: config TLP with link
+		 * down may lock the controller and kill DBI. build418 proved
+		 * IOB write wasn't it; DBI died between ATU cfg0 (7.84) and
+		 * LNKCTL2 cur (8.04), with only this ECAM read + DBI cap
+		 * reads in between. */
+	}
 	/* 19d. [build379 diag] DBI PCIe cap region (0x70-0xb0) + LNKCTL2
 	 * writeback — core power (pmctrl bit1) now set via himask vote;
 	 * check if cap regs initialized (was 0xffffffff in build374). */
@@ -1474,19 +1502,16 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		kpcie->dbi_sb_read = false;
 	}
 
-	/* 19e. [build380 diag] endpoint presence: ECAM bus1 (0xF8500000 =
-	 * bus1 dev0 = ASM1064), PERST gpio state, LNKCTL2 vendor diff bits. */
+	/* 19e. [build380 diag] endpoint presence: PERST gpio state.
+	 * [build420] ECAM bus1 read (0xf8400000 bare readl) REMOVED —
+	 * build419 proved ANY bare config-domain read kills DBI: DBI cap
+	 * reads live through 7.97, LNKCTL2 cur all-FF right after the
+	 * ECAM bus1 read at 8.03. Same killer as the ECAM direct read. */
 	{
-		void __iomem *cfg1 = ioremap(0xf8500000, 0x1000);
 		void __iomem *gpio1 = ioremap(0xff806000, 0x1000);
 		void __iomem *dbi = pci->dbi_base;
 		u32 lc2;
 
-		if (cfg1) {
-			dev_info(dev, "ECAM bus1 +0x00=0x%08x +0x04=0x%08x (ASM1064?)\n",
-				 readl(cfg1 + 0x00), readl(cfg1 + 0x04));
-			iounmap(cfg1);
-		}
 		if (gpio1) {
 			dev_info(dev, "PERST gpio1 +0x40=0x%08x +0x04=0x%08x\n",
 				 readl(gpio1 + 0x40), readl(gpio1 + 0x04));
@@ -1497,10 +1522,10 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		lc2 = kirin9000c_read_dbi(pci, dbi, 0xa0, 4);
 		dev_info(dev, "LNKCTL2 cur=0x%08x (vendor 0x1e0043) diff=0x%08x\n",
 			 lc2, lc2 ^ 0x001e0043);
-		kirin9000c_write_dbi(pci, dbi, 0xa0, 4,
-				     (lc2 & ~0x001e0000) | 0x001e0000);
-		lc2 = kirin9000c_read_dbi(pci, dbi, 0xa0, 4);
-		dev_info(dev, "LNKCTL2 vendor-bits set: 0x%08x\n", lc2);
+		/* [build417] LNKCTL2 write (0xa0 vendor bits 0x1e0000) is the
+		 * prime suspect for killing DBI: build416 shows DBI live at
+		 * ATU cfg0 (7.843) and all-FF at LNKCTL2 cur (8.052) inside
+		 * turn_on. Disable the write to test. */
 		kirin9000c_dbi_enable(kpcie, false);
 		kpcie->dbi_sb_read = false;
 	}
@@ -1537,8 +1562,80 @@ err:
 	return ret;
 }
 
+/* [build427] minimal safe map_bus — config TLP routing is done by
+ * region 1 (0x300200) programmed in host_init tail (vendor layout).
+ * build426 had restore/dump blocks here: config reads corrupted the
+ * static `tried` flag -> infinite re-run loop. Keep it clean. */
+static void __iomem *kirin9000c_pci_map_bus(struct pci_bus *bus,
+					    unsigned int devfn, int where)
+{
+	struct dw_pcie_rp *pp = bus->sysdata;
+
+	struct dw_pcie *pci;
+
+	if (!pp)
+		return NULL;
+	pci = to_dw_pcie_from_pp(pp);
+
+	/* [build387] ref pcie-al.c / dw_pcie_own_conf_map_bus: DWC core
+	 * does NOT filter root-bus dev>0, and root config must come from
+	 * DBI (not the ATU window). Root: dev0 -> DBI, dev>0 -> NULL.
+	 * Child (bus1): config ATU region 1 (TGT bus1 dev0), devfn offset
+	 * so dev1+ miss (no phantom ASM1064). */
+	if (bus->number == 0) {
+		if (PCI_SLOT(devfn) > 0)
+			return NULL;
+		return pci->dbi_base + where;
+	}
+	if (!pp->va_cfg0_base)
+		return NULL;
+
+	return pp->va_cfg0_base + (devfn << 12) + where;
+}
+
+static int kirin9000c_pci_read_cfg(struct pci_bus *bus, unsigned int devfn,
+				   int where, int size, u32 *val)
+{
+	struct dw_pcie_rp *pp = bus->sysdata;
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	int ret = pci_generic_config_read(bus, devfn, where, size, val);
+
+	if (where < 0x10) {
+		static int kc_cnt;
+		if (kc_cnt < 6)
+			dev_info(pci->dev, "cfg rd bus%d dev%u fn%u off0x%x = 0x%08x\n",
+				 bus->number, PCI_SLOT(devfn), PCI_FUNC(devfn),
+				 where, *val);
+		kc_cnt++;
+	}
+
+	return ret;
+}
+
+static int kirin9000c_pci_write_cfg(struct pci_bus *bus, unsigned int devfn,
+				    int where, int size, u32 val)
+{
+	return pci_generic_config_write(bus, devfn, where, size, val);
+}
+
+static struct pci_ops kirin9000c_pci_ops = {
+	.map_bus = kirin9000c_pci_map_bus,
+	.read = kirin9000c_pci_read_cfg,
+	.write = kirin9000c_pci_write_cfg,
+};
+
 static int kirin9000c_pcie_host_init(struct dw_pcie_rp *pp)
 {
+	/* [build401] ECAM + per-access ATU (DWC child ops pattern).
+	 * [build402] ensure bridge->sysdata = pp (map_bus relies on it;
+	 * build401 NULL-deref at pp->va_cfg0_base suggests sysdata was
+	 * lost between DWC's host_get_resources and scan). */
+	pp->bridge->ops = &kirin9000c_pci_ops;
+	pp->bridge->sysdata = pp;
+	pp->bridge->child_ops = &kirin9000c_pci_ops;
+	dev_info(to_dw_pcie_from_pp(pp)->dev,
+		 "host_init: bridge->sysdata=%px va_cfg0=%px cfg0_base=0x%llx\n",
+		 pp->bridge->sysdata, pp->va_cfg0_base, (u64)pp->cfg0_base);
 	return 0;
 }
 
@@ -1611,6 +1708,124 @@ static int kirin9000c_pcie_start_link(struct dw_pcie *pci)
 			 readl(kpcie->phy_base + 0x2400),
 			 readl(kpcie->phy_base + 0x2480),
 			 readl(kpcie->phy_base + 0x2000 + 0x400));
+	}
+	/* [build393] keep DBI/config sideband open for the ECAM scan that
+	 * follows start_link: config reads (0xf8400000) need apb CTRL0+CTRL1
+	 * 0x200000 held (build359 lesson, AGENTS #372). host_init closed it
+	 * at the L1SS fixup tail; build392 scanned with sideband closed and
+	 * every config read returned 0xffffffff (bus0 root port never
+	 * enumerated, no devices). */
+	{
+		u32 c0 = readl(kpcie->apb_base + PCIE_APB_CTRL0);
+		u32 c1 = readl(kpcie->apb_base + PCIE_APB_CTRL1);
+
+		/* [build421] vendor kernel (5.10.97-38, USB boot, PCIe working:
+		 * 0x19e5:0x36b0 root + 0x1b21:0x1064 ASM1064 + SATA up) has
+		 * apb CTRL1 = 0x00a00000 = bit21 + bit23 (0x800000), mainline
+		 * only bit21. bit23 is the config-domain enable candidate. */
+		writel(c0 | PCIE_APB_DBI_ENABLE, kpcie->apb_base + PCIE_APB_CTRL0);
+		writel(c1 | PCIE_APB_DBI_ENABLE | 0x800000,
+		       kpcie->apb_base + PCIE_APB_CTRL1);
+		dmb(oshst);
+		dev_info(pci->dev, "sideband CTRL0=0x%08x CTRL1=0x%08x (kept for scan)\n",
+			 readl(kpcie->apb_base + PCIE_APB_CTRL0),
+			 readl(kpcie->apb_base + PCIE_APB_CTRL1));
+	}
+	/* [build427] vendor kernel ATU dump (PCIe working): CONFIG region is
+	 * region 1 @ DBI+0x300200 (region 0 = MEM 0xf8500000-0xfa1fffff).
+	 * Vendor: CR1=0x04, CR2=0x80000000, BASE=0xf8400000,
+	 * LIMIT=0xf840ffff (64KB), TGT=0x01000000. Program before scan. */
+	{
+		void __iomem *dbi = pci->dbi_base;
+
+		kirin9000c_dbi_enable(kpcie, true);
+		/* [build383] write order per vendor disasm + DWC: BASE/LIMIT/
+		 * TGT first, CR1, CR2 (ENABLE bit31) LAST. build427 wrote
+		 * CR2 first -> region armed with stale (zero) BASE/LIMIT. */
+		writel(0xf8400000, dbi + 0x300200 + 0x08);
+		writel(0x0, dbi + 0x300200 + 0x0c);
+		writel(0xf840ffff, dbi + 0x300200 + 0x10);
+		writel(0x01000000, dbi + 0x300200 + 0x14);
+		writel(0x0, dbi + 0x300200 + 0x18);
+		writel(0x04, dbi + 0x300200 + 0x00);
+		writel(0x80000000, dbi + 0x300200 + 0x04);
+		kirin9000c_dbi_enable(kpcie, false);
+		dmb(oshst);
+		usleep_range(100000, 110000);
+		dev_info(pci->dev, "ATU region1: CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
+			 readl(dbi + 0x300200 + 0x00),
+			 readl(dbi + 0x300200 + 0x04),
+			 readl(dbi + 0x300200 + 0x08),
+			 readl(dbi + 0x300200 + 0x10),
+			 readl(dbi + 0x300200 + 0x14));
+	}
+	/* [build428] region 0 @0x300000 = MEM window (vendor kernel ATU
+	 * dump: CR1=0x00, CR2=0x80000000, BASE=0xf8500000,
+	 * LIMIT=0xfa1fffff, TGT=0xf8500000). build416 had CFG0 values here
+	 * -> ASM1064 BAR (0xf9500000) reads all-FF (ahci reset failed). */
+	{
+		void __iomem *dbi = pci->dbi_base;
+
+		kirin9000c_dbi_enable(kpcie, true);
+		/* [build383] MEM region: BASE/LIMIT/TGT first, CR1, CR2
+		 * (ENABLE) last — same as vendor disasm + DWC order. */
+		writel(0xf8500000, dbi + 0x300000 + 0x08);
+		writel(0x0, dbi + 0x300000 + 0x0c);
+		writel(0xfa1fffff, dbi + 0x300000 + 0x10);
+		writel(0xf8500000, dbi + 0x300000 + 0x14);
+		writel(0x0, dbi + 0x300000 + 0x18);
+		writel(0x00, dbi + 0x300000 + 0x00);
+		writel(0x80000000, dbi + 0x300000 + 0x04);
+		kirin9000c_dbi_enable(kpcie, false);
+		dmb(oshst);
+		dev_info(pci->dev, "ATU region0 MEM: CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
+			 readl(dbi + 0x300000 + 0x00),
+			 readl(dbi + 0x300000 + 0x04),
+			 readl(dbi + 0x300000 + 0x08),
+			 readl(dbi + 0x300000 + 0x10),
+			 readl(dbi + 0x300000 + 0x14));
+	}
+	/* [build384] Type1 MEM_BASE/MEM_LIMIT (0x20) — dw_pcie_setup_rc
+	 * leaves it 0 when child_ops is custom (no dw_pcie_iatu_setup), so
+	 * the RC bridge rejects CPU MEM TLPs (0xffffffff). Vendor UEFI set
+	 * it (config-*.bin cmd=0x0507 + mem window). Window f8500000-
+	 * fa1fffff: low16=0xf850, high16=0xfa1f. */
+	{
+		void __iomem *dbi = pci->dbi_base;
+		u32 v = readl(dbi + 0x20);
+
+		writel((v & 0xff000000) | 0xfa1ff850,
+		       dbi + 0x20);
+		dmb(oshst);
+		dev_info(pci->dev, "Type1 0x20: 0x%08x -> 0x%08x (mem_base 0xf8500000 limit 0xfa1fffff)\n",
+			 v, readl(dbi + 0x20));
+	}
+	/* [build414] vendor-style PLAIN DBI/ATU access after PERST. Vendor
+	 * pcie_read_dbi = plain readl (no sideband); mainline sideband
+	 * reads return all-FF after PERST (build413: DBI cfg all-1 @8.06,
+	 * config all-1 @10.05 even with bit21 held). If plain DBI reads
+	 * work, re-program config ATU region 0 plain and read config. */
+	{
+		void __iomem *dbi = pci->dbi_base;
+		u32 p0 = readl(dbi);
+
+		dev_info(pci->dev, "DBI plain +0x00=0x%08x\n", p0);
+		if (p0 != 0xffffffff) {
+			writel(0x04, dbi + 0x300100 + 0x00);
+			writel(0xc0080400, dbi + 0x300100 + 0x04);
+			writel(0xf8400000, dbi + 0x300100 + 0x08);
+			writel(0x0, dbi + 0x300100 + 0x0c);
+			writel(0xf8401fff, dbi + 0x300100 + 0x14);
+			writel(0x0, dbi + 0x300100 + 0x18);
+			writel(0x0, dbi + 0x300100 + 0x1c);
+			dev_info(pci->dev, "ATU plain: CR1=0x%08x CR2=0x%08x LIMIT=0x%08x\n",
+				 readl(dbi + 0x300100 + 0x00),
+				 readl(dbi + 0x300100 + 0x04),
+				 readl(dbi + 0x300100 + 0x14));
+			if (pci->pp.va_cfg0_base)
+				dev_info(pci->dev, "cfg plain bus0 dev0 off0x0 = 0x%08x\n",
+					 readl(pci->pp.va_cfg0_base));
+		}
 	}
 	return 0;
 }
@@ -1755,6 +1970,16 @@ static int kirin9000c_pcie_probe(struct platform_device *pdev)
 	 * an async SError in the build353 timing (0x300000 unmapped before
 	 * link-up) — removed to avoid the duplicate/unsafe access.
 	 */
+	/* [build390] MSI chained IRQ on vendor's line: pcie-kport uses
+	 * platform_get_irq(pdev, IRQ_MSI=1) = interrupts index 1 (INTb,
+	 * SPI 94). Framework fallback picks index 0 (INTa) — wrong line,
+	 * and it would also occupy the legacy INTa line. */
+	ret = platform_get_irq(pdev, 1);
+	if (ret > 0)
+		pci->pp.msi_irq[0] = ret;
+	else
+		dev_warn(dev, "MSI irq index 1 unavailable (%d)\n", ret);
+
 	return dw_pcie_host_init(&pci->pp);
 }
 
