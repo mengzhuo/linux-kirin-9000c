@@ -925,7 +925,7 @@
 		reg = <0 0xedc00000 0 0x400000>,
 		      <0 0xee1a3000 0 0x1000>,
 		      <0 0xee1a0000 0 0x3000>,
-		      <0 0xea000000 0 0x2000>;
+		      <0 0xea000000 0 0x40000>;
 		reg-names = "dbi", "apb", "phy", "config";
 		clocks = <&pcie1_aux>, <&pcie1_apb_phy>, <&pcie1_apb_sys>,
 			 <&pcie1_aclk>, <&hsdt_tcu>, <&pcie1_tbu>, <&pcie_refclk>;
@@ -952,6 +952,7 @@
 		lim_speed = <3>;
 		chip_type = <2>;
 		rc-id = <1>;
+		reset-gpio = <&gpio_hsdt 9 0>;
 		iso_info = <0 16>;
 		noc_target_id = <0x22>;
 		num-viewport = <16>;
@@ -960,8 +961,8 @@
 		ep_device_type = <0>;
 		support_32k_idle;
 		board_type = <2>;
-		/* build165: disabled until PCIe0 works (phy 0xee1a0000 not powered) */
-		status = "disabled";
+		/* [build392] enabled: driver parameterized per-RC (rc-id) */
+		status = "okay";
 
 		pcie_kport_phy {
 			compatible = "pcie,xw-phy";
@@ -1061,6 +1062,20 @@
 		gpio-controller;
 		#gpio-cells = <2>;
 		gpio-ranges = <&pinctrl 1 1 17>, <&pinctrl 20 18 12>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		status = "okay";
+	};
+
+	/* [build392] HSDT0 GPIO bank (vendor gpio@ee267000) — PCIe1 PERST
+	 * pin9. No gpio-ranges: raw DIR/DATA toggle; the hsdt pinctrl
+	 * (0xEE266000) pin mux is left at firmware default. */
+	gpio_hsdt: gpio@ee267000 {
+		compatible = "arm,hiv500";
+		reg = <0 0xee267000 0 0x1000>;
+		interrupts = <0 0x248 4>;
+		gpio-controller;
+		#gpio-cells = <2>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
 		status = "okay";

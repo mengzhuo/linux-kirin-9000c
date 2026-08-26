@@ -69,8 +69,33 @@ struct kirin9000c_pcie {
 	struct reset_control		*reset;
 	struct gpio_desc		*reset_gpio;
 	struct kirin9000c_pcie_phy	*phy;
+	struct delayed_work		rescan_work;
 	bool				dbi_sb_read;
 	u32				rc_id;
+
+	/* [build392] per-RC parameters (9000S pcie-jun.c rc_id branches).
+	 * rc0 values = the proven PCIe0 constants (unchanged behavior);
+	 * rc1 values from the vendor source table. Gates are shared
+	 * (vendor STAT 0x2fc6/0x0d3e already opens both RCs' gates). */
+	u32				rst_mask;	/* reset_ctrl crg+0x64/0x60 */
+	u32				asyncbrg_bit;	/* reset_asyncbrg */
+	u32				por_n_bit;	/* ctrl_por_n_rst */
+	u32				noc_mask;	/* noc_power_jun doorbell */
+	u32				noc_val;	/* noc_power_jun poll bit */
+	u32				pciectrl_off;	/* 0x300 rc0 / 0x304 rc1 */
+	u32				refgate_reg;	/* refclk gates: 0x14 rc0 / 0x04 rc1 */
+	u32				phyref_bit;	/* 0x40 rc0 / 0x10 rc1 */
+	u32				iogate_bit;	/* 0x80 rc0 / 0x20 rc1 */
+	u32				hpdeb_reg;	/* hp+debounce: 0x10 rc0 / 0x00 rc1 */
+	u32				hpdeb_val;	/* 0x6 rc0 / 0xC0 rc1 */
+	resource_size_t			tbu_phys;	/* 0xEE080000 rc0 / 0xEE180000 rc1 */
+	u32				pll_state_off;	/* 0x204 rc0 / 0x208 rc1 */
+	bool				splt_set;	/* DBI_EP_SPLT: rc0 clr / rc1 set */
+	/* [build392] per-RC ATU windows (DTS reg/ranges + vendor ATU dump):
+	 * config region1 TGT 0x01000000 is shared; MEM region0 TGT = base. */
+	u32				cfg_atu_base, cfg_atu_limit;
+	u32				mem_atu_base, mem_atu_limit, mem_atu_tgt;
+	u32				type1_mem;	/* DBI+0x20 bridge mem window */
 };
 
 /*
@@ -174,9 +199,9 @@ static void kirin9000c_hsdt_crg_write(struct kirin9000c_pcie *kpcie,
 static void kirin9000c_reset_ctrl(struct kirin9000c_pcie *kpcie, bool disable)
 {
 	if (disable)
-		kirin9000c_hsdt_crg_write(kpcie, 0x02e003fe, 0x64);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->rst_mask, 0x64);
 	else
-		kirin9000c_hsdt_crg_write(kpcie, 0x02e003fe, 0x60);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->rst_mask, 0x60);
 }
 
 /*
@@ -186,9 +211,9 @@ static void kirin9000c_reset_ctrl(struct kirin9000c_pcie *kpcie, bool disable)
 static void kirin9000c_reset_asyncbrg(struct kirin9000c_pcie *kpcie, bool disable)
 {
 	if (disable)
-		kirin9000c_hsdt_crg_write(kpcie, 0x10, 0x64);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->asyncbrg_bit, 0x64);
 	else
-		kirin9000c_hsdt_crg_write(kpcie, 0x10, 0x60);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->asyncbrg_bit, 0x60);
 }
 
 /*
@@ -239,6 +264,8 @@ static void kirin9000c_natural_cfg(struct kirin9000c_pcie *kpcie)
 		(val & 0xfff7ffff) | 0x20000, 0x04);
 }
 
+static atomic_t kirin9000c_fnpll_cnt = ATOMIC_INIT(0);
+
 /*
  * Official pcie_refclk_ctrl ENABLE (pcie-jun.c L573-600):
  *   fnpll_param: pcie_fnpll_cfg_init_set (23 FNPLL regs @0xEE263000) +
@@ -279,33 +306,44 @@ static int kirin9000c_refclk_ctrl(struct kirin9000c_pcie *kpcie,
 	for (i = 0; i < ARRAY_SIZE(fnpll_tbl); i++)
 		writel(fnpll_tbl[i][1], kpcie->pll_base + fnpll_tbl[i][0]);
 	udelay(1);
-	/* [build349] 9000C: 0x190=0x1 (en), NOT 0x2 (fsm trigger breaks PIPE) */
-	writel(0x1, kpcie->crg_base + 0x190);
-	writel(0x2ee00000, kpcie->crg_base + 0x194);
+	/* [build392] FNPLL is SHARED between both RCs — vendor refcounts it
+	 * (pcie-jun.c fnpll_param + fnpll_cnt): every RC writes the config
+	 * table, but only the FIRST RC writes the PLL trigger (CTRL0) + FCW.
+	 * Re-triggering on the 2nd RC glitches the shared refclk -> PCIe1
+	 * LTSSM never trains at cold boot (a later re-probe works because
+	 * the PLL is long settled). Gate the trigger to the first caller. */
+	if (atomic_inc_return(&kirin9000c_fnpll_cnt) == 1) {
+		/* [build349] 9000C: 0x190=0x1 (en), NOT 0x2 (fsm trigger breaks PIPE) */
+		writel(0x1, kpcie->crg_base + 0x190);
+		writel(0x2ee00000, kpcie->crg_base + 0x194);
+	}
 	udelay(30);
 
 	val = kirin9000c_apb_phy_readl(kpcie, 0x00);
 	kirin9000c_apb_phy_writel(kpcie, val & ~0x4000, 0x00);
-	writel(0x6, kpcie->crg_base + 0x10);
-	val = readl(kpcie->crg_base + 0x300);
-	writel(val & ~2, kpcie->crg_base + 0x300);
-	writel(0x40, kpcie->crg_base + 0x14);
+	/* [build392] per-RC: hp/debounce gate reg+val, PCIECTRL offset,
+	 * phyref/io gate reg+bit (9000S pcie-jun.c rc_id branches). */
+	writel(kpcie->hpdeb_val, kpcie->crg_base + kpcie->hpdeb_reg);
+	val = readl(kpcie->crg_base + kpcie->pciectrl_off);
+	writel(val & ~2, kpcie->crg_base + kpcie->pciectrl_off);
+	writel(kpcie->phyref_bit, kpcie->crg_base + kpcie->refgate_reg);
 	val = kirin9000c_apb_ctrl_readl(kpcie, 0x54);
 	kirin9000c_apb_ctrl_writel(kpcie, val & 0xfff9ffff, 0x54);
-	val = readl(kpcie->crg_base + 0x300);
-	writel(val & ~1, kpcie->crg_base + 0x300);
-	writel(0x80, kpcie->crg_base + 0x14);
+	val = readl(kpcie->crg_base + kpcie->pciectrl_off);
+	writel(val & ~1, kpcie->crg_base + kpcie->pciectrl_off);
+	writel(kpcie->iogate_bit, kpcie->crg_base + kpcie->refgate_reg);
 	/* [build335] oe/ie config (9000S ioref_gt tail) */
-	val = readl(kpcie->crg_base + 0x300);
-	writel(val & ~(0x200 | 0x40 | 0x800), kpcie->crg_base + 0x300);
-	val = readl(kpcie->crg_base + 0x300);
+	val = readl(kpcie->crg_base + kpcie->pciectrl_off);
+	writel(val & ~(0x200 | 0x40 | 0x800), kpcie->crg_base + kpcie->pciectrl_off);
+	val = readl(kpcie->crg_base + kpcie->pciectrl_off);
 	writel((val & ~(0x20000000 | 0x10000000)) | 0x8000000,
-	       kpcie->crg_base + 0x300);
+	       kpcie->crg_base + kpcie->pciectrl_off);
 	dmb(oshst);
-	dev_info(dev, "refclk: PLL +0x190=0x%08x +0x194=0x%08x gates +0x300=0x%08x\n",
+	dev_info(dev, "refclk: PLL +0x190=0x%08x +0x194=0x%08x gates +0x%x=0x%08x\n",
 		 readl(kpcie->crg_base + 0x190),
 		 readl(kpcie->crg_base + 0x194),
-		 readl(kpcie->crg_base + 0x300));
+		 kpcie->pciectrl_off,
+		 readl(kpcie->crg_base + kpcie->pciectrl_off));
 	return 0;
 }
 
@@ -317,9 +355,9 @@ static int kirin9000c_refclk_ctrl(struct kirin9000c_pcie *kpcie,
 static void kirin9000c_ctrl_por_n_rst(struct kirin9000c_pcie *kpcie, bool disable)
 {
 	if (disable)
-		kirin9000c_hsdt_crg_write(kpcie, 0x80, 0x64);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->por_n_bit, 0x64);
 	else
-		kirin9000c_hsdt_crg_write(kpcie, 0x80, 0x60);
+		kirin9000c_hsdt_crg_write(kpcie, kpcie->por_n_bit, 0x60);
 }
 
 /*
@@ -356,7 +394,12 @@ static void kirin9000c_en_dbi_ep_splt(struct kirin9000c_pcie *kpcie)
 {
 	u32 val = kirin9000c_apb_ctrl_readl(kpcie, 0x78);
 
-	kirin9000c_apb_ctrl_writel(kpcie, val & ~1u, 0x78);
+	/* [build392] polarity differs per RC (9000S pcie-jun.c
+	 * pcie_en_dbi_ep_splt): rc0 clears DBI_EP_SPLT_BIT, rc1 SETS it. */
+	if (kpcie->splt_set)
+		kirin9000c_apb_ctrl_writel(kpcie, val | 1u, 0x78);
+	else
+		kirin9000c_apb_ctrl_writel(kpcie, val & ~1u, 0x78);
 }
 
 /*
@@ -368,8 +411,8 @@ static void kirin9000c_en_dbi_ep_splt(struct kirin9000c_pcie *kpcie)
 static int kirin9000c_noc_power_jun(struct kirin9000c_pcie *kpcie,
 				    bool exit_idle, struct device *dev)
 {
-	u32 val_bits = 0x200;	/* RC0: NOC_PCIE0_POWER bit9 */
-	u32 mask_bits = 0x02000000; /* RC0: NOC_PCIE0_POWER_MASK bit25 */
+	u32 val_bits = kpcie->noc_val;
+	u32 mask_bits = kpcie->noc_mask;
 	u32 val;
 	int time = 1000;
 
@@ -508,8 +551,9 @@ static void kirin9000c_l1ss_fixup(struct kirin9000c_pcie *kpcie)
 #define PCIE_HSDT0_GATEB_STAT	0x18
 
 
-static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
+static int kirin9000c_pcie_enable_hsdt0_gates(struct kirin9000c_pcie *kpcie)
 {
+	struct device *dev = kpcie->pci.dev;
 	void __iomem *crg;
 
 	crg = ioremap(PCIE_HSDT0_CRG_BASE, PCIE_HSDT0_CRG_SIZE);
@@ -548,6 +592,10 @@ static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
 		if (sctrl) {
 			writel(0x00080000, sctrl + 0x170);
 			writel(0x08000010, sctrl + 0x170);
+			/* [build392] pcie1_aux gate (sctrl+0x170 bit20 =
+			 * 0x100000) — vendor working STAT 0x0d3ff51f has
+			 * BOTH aux bits; PCIe1 needs its own. */
+			writel(0x00100000, sctrl + 0x170);
 			dmb(oshst);
 			dev_info(dev, "SCTRL pcie_aux STAT(+0x178): 0x%08x\n",
 				 readl(sctrl + 0x178));
@@ -663,11 +711,11 @@ static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
 			 * pmctrl+0x30=0x4 is the one live pmctrl data-register
 			 * change correlating with the DBI-read SError. build350
 			 * (DBI-OK) never touches pmctrl data regs. */
-			writel(0x02000000, pmc + 0x380);
+			writel(kpcie->noc_mask, pmc + 0x380);
 			dmb(oshst);
 			for (i = 0; i < 1000; i++) {
 				v = readl(pmc + 0x384);
-				if (!(v & 0x200))
+				if (!(v & kpcie->noc_val))
 					break;
 				udelay(10);
 			}
@@ -737,10 +785,10 @@ static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
 			 * (build167: vendor order = FNPLL table -> crg+0x190/
 			 * 0x194 enable -> crg+0x00=6 -> crg+0x300 RMWs -> ...).
 			 */
-			writel(0x02e003fe, hsdt + 0x64);	/* ALL vendor-released resets */
+			writel(kpcie->rst_mask, hsdt + 0x64);	/* vendor-released resets (per-RC) */
 			dmb(oshst);
 			udelay(10);
-			writel(0x02e003fe, hsdt + 0x64);
+			writel(kpcie->rst_mask, hsdt + 0x64);
 			dmb(oshst);
 			usleep_range(100, 200);
 			dev_info(dev, "HSDT rst STATUS +0x68=0x%08x (want bits 0x300 clear)\n",
@@ -789,11 +837,11 @@ static int kirin9000c_pcie_enable_hsdt0_gates(struct device *dev)
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3002702, 0, 0, 0, 0, &res); /* mem_unsec, rc_id=0 */
+			      0xc3002702, kpcie->rc_id, 0, 0, 0, &res); /* mem_unsec */
 		dev_info(dev, "mem_unsec FFA: a0=0x%lx a1=0x%lx a2=0x%lx\n",
 			 res.a0, res.a1, res.a2);
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3002700, 0, 0, 0, 0, &res); /* tbu_bypass, rc_id=0 */
+			      0xc3002700, kpcie->rc_id, 0, 0, 0, &res); /* tbu_bypass */
 		dev_info(dev, "tbu_bypass FFA: a0=0x%lx\n", res.a0);
 		/* [build390] tcuctl(0xc3001e00) REMOVED: 9000S pcie-jun.c
 		 * is_smmu_bypass()=true here (vendor cfg MM_IOMMU_DMA=y but
@@ -943,6 +991,24 @@ static void kirin9000c_pcie_l1ss_init(struct kirin9000c_pcie *kpcie)
 		 l1ss_ctrl1, ep_l1ss_ctrl2);
 }
 
+/* [build392] The MAXIO NVMe endpoint boots its controller firmware after
+ * link-up and won't answer BAR0 MMIO for several seconds; the in-scan
+ * nvme probe fails ENODEV and won't retry on its own. Rescan the bus once
+ * a few seconds after probe (rescan only re-probes unbound devices). */
+static void kirin9000c_rescan_work(struct work_struct *work)
+{
+	struct kirin9000c_pcie *kpcie = container_of(to_delayed_work(work),
+						       struct kirin9000c_pcie, rescan_work);
+	struct pci_host_bridge *bridge = kpcie->pci.pp.bridge;
+	struct pci_bus *bus = bridge ? bridge->bus : NULL;
+
+	if (!bus)
+		return;
+	pci_lock_rescan_remove();
+	pci_rescan_bus(bus);
+	pci_unlock_rescan_remove();
+}
+
 static void kirin9000c_pcie_post_init(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
@@ -952,36 +1018,19 @@ static void kirin9000c_pcie_post_init(struct dw_pcie_rp *pp)
 	kirin9000c_pcie_aspm_init(kpcie);
 	kirin9000c_pcie_l1ss_init(kpcie);
 
-	kirin9000c_pcie_setup_outbound_atu(pci);
+	/* [build392] setup_outbound_atu moved to host_init (before scan);
+	 * only the inbound (MSI/doorbell) ATU stays post-scan. */
 	kirin9000c_pcie_setup_inbound_atu(pci);
 
-	/* [build382] post-scan diagnostic: ahci probe reads BAR all-FF
-	 * (Controller reset failed). Verify config WRITE reaches the
-	 * device (BAR0 writeback) and test MMIO via region 0 (MEM). */
-	{
-		void __iomem *cfg = pp->va_cfg0_base;
-		u32 bar;
+	/* [build392] removed the build382 post-scan BAR0-write diagnostic:
+	 * it wrote 0xf9500000 (a PCIe0 address) into the child endpoint's
+	 * BAR0 register via va_cfg0_base+0x10 — on PCIe1 that CLOBBERS the
+	 * NVMe's BAR assignment, breaking it until a rescan re-assigns. */
 
-		if (cfg) {
-			dev_info(pci->dev, "post cfg rd +0x00 = 0x%08x\n",
-				 readl(cfg + 0x00));
-			writel(0xf9500000, cfg + 0x10);
-			dmb(oshst);
-			bar = readl(cfg + 0x10);
-			dev_info(pci->dev, "post cfg BAR0 writeback: 0x%08x\n",
-				 bar);
-			{
-				void __iomem *mm =
-					ioremap(0xf9500000, 0x1000);
-
-				if (mm) {
-					dev_info(pci->dev, "post MMIO 0xf9500000: +0x00=0x%08x +0x04=0x%08x\n",
-						 readl(mm), readl(mm + 0x04));
-					iounmap(mm);
-				}
-			}
-		}
-	}
+	/* [build392] endpoint (NVMe) needs a few seconds after link-up before
+	 * its BAR0 answers; rescan once to re-probe it when ready. */
+	if (kpcie->rc_id == 1)
+		schedule_delayed_work(&kpcie->rescan_work, msecs_to_jiffies(5000));
 }
 
 /*
@@ -1002,8 +1051,10 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 	 * pad=<0x38 0x00> (pad reg 0xff801838 = 0). GPIO data/dir writes
 	 * (0x00/0x04/0x40) all stuck on build384-387 while IRQ regs (0x88)
 	 * wrote fine — pad unlock is the remaining suspect for why pin14
-	 * output never drives. Read-modify-write only if value differs. */
-	{
+	 * output never drives. Read-modify-write only if value differs.
+	 * rc0-only: PCIe1 PERST is pin9 on gpio@ee267000 (different pad,
+	 * hsdt pinctrl 0xEE266000) — nothing to do here for rc1. */
+	if (kpcie->rc_id == 0) {
 		void __iomem *pad = ioremap(0xff801800, 0x1000);
 		u32 p14;
 
@@ -1076,7 +1127,7 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 	/* 1b. HSDT0 CRG gates — [build294 anchor] MUST open before any
 	 * hsdt MMIO (AGENTS #32: unclocked peripheral access = SError).
 	 * Vendor working STAT A=0x2fc6 B=0x0d3e (live-dump). */
-	ret = kirin9000c_pcie_enable_hsdt0_gates(dev);
+	ret = kirin9000c_pcie_enable_hsdt0_gates(kpcie);
 	if (ret)
 		goto err;
 
@@ -1296,8 +1347,8 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 
 		hv = readl(kpcie->crg_base + 0x0c);
 		writel(0x3fd6, kpcie->crg_base + 0x0c);
-		hv = readl(kpcie->crg_base + 0x204);
-		writel(0x30, kpcie->crg_base + 0x204);
+		hv = readl(kpcie->crg_base + kpcie->pll_state_off);
+		writel(0x30, kpcie->crg_base + kpcie->pll_state_off);
 		dmb(oshst);
 	}
 	ret = kirin9000c_noc_power_jun(kpcie, true, dev);
@@ -1348,9 +1399,9 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		struct arm_smccc_res res;
 
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3002702, 0, 0, 0, 0, &res);
+			      0xc3002702, kpcie->rc_id, 0, 0, 0, &res);
 		arm_smccc_smc(0xC400006F, (0 << 16) | KIRIN_FFA_DST_ID, 0,
-			      0xc3002700, 0, 0, 0, 0, &res);
+			      0xc3002700, kpcie->rc_id, 0, 0, 0, &res);
 		dev_info(dev, "SMMU FFA: mem_unsec/tbu_bypass done (bypass)\n");
 	}
 
@@ -1388,7 +1439,7 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 	 * after 101" = EN_ACK never set) -> endpoint DMA/MSI dropped ->
 	 * AHCI IDENTIFY timeout. Bypass mode: no TBU/TCU writes at all. */
 	{
-		void __iomem *tbu = ioremap(0xEE080000, 0x2000);
+		void __iomem *tbu = ioremap(kpcie->tbu_phys, 0x2000);
 
 		if (tbu) {
 			dev_info(dev, "TBU bypass (read-only): +0x00=0x%08x +0x04=0x%08x\n",
@@ -1437,49 +1488,8 @@ static int kirin9000c_pcie_turn_on(struct kirin9000c_pcie *kpcie)
 		kirin9000c_dbi_enable(kpcie, false);
 		kpcie->dbi_sb_read = false;
 	}
-	/* [build413] manual config ATU — vendor -38 unroll region 0 lives at
-	 * DBI+0x300100 (dw_pcie_prog_outbound_atu unroll path: w22 =
-	 * (index<<9)|0x100, CR1@w22+0x0 = type|bus<<20, CR2@w22+0x4 =
-	 * 0xc0080000|type<<8, LIMIT@w22+0x14, TGT@w22+0x18). build412 used
-	 * 0x300000 (0x100 off) and 0x80000000 CR2 — wrong. */
-	{
-		void __iomem *dbi = pci->dbi_base;
-		u32 atu = 0x300000 + 0x100;	/* unroll region 0 */
-		u32 type = 0x04;	/* PCIE_TLP_TYPE_CFG0_RDWR */
-		u64 src = 0xf8400000ULL;
-		u32 size = 0x2000;
-
-		kirin9000c_write_dbi(pci, dbi, atu + 0x00, 4, type | (0 << 20));
-		kirin9000c_write_dbi(pci, dbi, atu + 0x04, 4, 0xc0080000 | (type << 8));
-		kirin9000c_write_dbi(pci, dbi, atu + 0x08, 4, lower_32_bits(src));
-		kirin9000c_write_dbi(pci, dbi, atu + 0x0c, 4, upper_32_bits(src));
-		kirin9000c_write_dbi(pci, dbi, atu + 0x14, 4, lower_32_bits(src + size - 1));
-		kirin9000c_write_dbi(pci, dbi, atu + 0x18, 4, 0);
-		kirin9000c_write_dbi(pci, dbi, atu + 0x1c, 4, 0);
-		dev_info(dev, "ATU cfg0 @0x%x CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
-			 atu,
-			 kirin9000c_read_dbi(pci, dbi, atu + 0x00, 4),
-			 kirin9000c_read_dbi(pci, dbi, atu + 0x04, 4),
-			 kirin9000c_read_dbi(pci, dbi, atu + 0x08, 4),
-			 kirin9000c_read_dbi(pci, dbi, atu + 0x14, 4),
-			 kirin9000c_read_dbi(pci, dbi, atu + 0x18, 4));
-		/* [build407] IOB_TX_ECAM config-domain enable (Hi36C0
-		 * hi_pcie_ctrl_rc.c:646-667: AP_IOB_TX_REG=0 + IOB_TX_ECAM
-		 * CTRL0@0x600/CTRL1@0x604/ADDR@0x608). W515X firmware is
-		 * pcie-kport (no IOB code in 9000S) but desktop may need
-		 * the IOB ECAM window; try it on the APB base. */
-		/* [build418] IOB_TX_ECAM write DISABLED — prime suspect for
-		 * killing DBI: build416/417 show DBI live at ATU cfg0 (7.84)
-		 * and all-FF at LNKCTL2 cur (8.05). W515X is pcie-kport (no
-		 * IOB in 9000S src); writing APB+0x600 hits a non-IOB
-		 * register and may switch the DBI domain. */
-		/* [build419] ECAM direct read (0xf8400000, link-up NOT yet
-		 * achieved) DISABLED — next suspect: config TLP with link
-		 * down may lock the controller and kill DBI. build418 proved
-		 * IOB write wasn't it; DBI died between ATU cfg0 (7.84) and
-		 * LNKCTL2 cur (8.04), with only this ECAM read + DBI cap
-		 * reads in between. */
-	}
+	/* [build392] build413 manual config ATU removed — framework
+	 * (dw_child_pcie_ops) handles config ATU per-access. */
 	/* 19d. [build379 diag] DBI PCIe cap region (0x70-0xb0) + LNKCTL2
 	 * writeback — core power (pmctrl bit1) now set via himask vote;
 	 * check if cap regs initialized (was 0xffffffff in build374). */
@@ -1632,10 +1642,27 @@ static int kirin9000c_pcie_host_init(struct dw_pcie_rp *pp)
 	 * lost between DWC's host_get_resources and scan). */
 	pp->bridge->ops = &kirin9000c_pci_ops;
 	pp->bridge->sysdata = pp;
-	pp->bridge->child_ops = &kirin9000c_pci_ops;
+	/* [build392] do NOT override child_ops — the framework's
+	 * dw_child_pcie_ops handles child config via per-access ATU and
+	 * enables dw_pcie_iatu_setup (mem windows from ranges). This is the
+	 * vendor (9000S pcie-kport) architecture: vendor never overrides
+	 * child_ops. The custom static-ECAM child path broke PCIe1. */
 	dev_info(to_dw_pcie_from_pp(pp)->dev,
 		 "host_init: bridge->sysdata=%px va_cfg0=%px cfg0_base=0x%llx\n",
 		 pp->bridge->sysdata, pp->va_cfg0_base, (u64)pp->cfg0_base);
+
+	/* [build392] arm the MEM outbound ATU window BEFORE the pci scan
+	 * (post_init runs after the scan — nvme probes during the scan and
+	 * failed ENODEV on BAR0; needed a rescan after post_init armed it). */
+	kirin9000c_pcie_setup_outbound_atu(to_dw_pcie_from_pp(pp));
+
+	/* [build392] endpoint (MAXIO NVMe) needs a few seconds after link-up
+	 * for its controller to boot before BAR0 answers. On the deferred
+	 * retry path the link is already up when host_init runs (start_link
+	 * gets skipped), so the settle must live here, not only in
+	 * start_link. */
+	if (dw_pcie_link_up(to_dw_pcie_from_pp(pp)))
+		msleep(3000);
 	return 0;
 }
 
@@ -1731,60 +1758,10 @@ static int kirin9000c_pcie_start_link(struct dw_pcie *pci)
 			 readl(kpcie->apb_base + PCIE_APB_CTRL0),
 			 readl(kpcie->apb_base + PCIE_APB_CTRL1));
 	}
-	/* [build427] vendor kernel ATU dump (PCIe working): CONFIG region is
-	 * region 1 @ DBI+0x300200 (region 0 = MEM 0xf8500000-0xfa1fffff).
-	 * Vendor: CR1=0x04, CR2=0x80000000, BASE=0xf8400000,
-	 * LIMIT=0xf840ffff (64KB), TGT=0x01000000. Program before scan. */
-	{
-		void __iomem *dbi = pci->dbi_base;
-
-		kirin9000c_dbi_enable(kpcie, true);
-		/* [build383] write order per vendor disasm + DWC: BASE/LIMIT/
-		 * TGT first, CR1, CR2 (ENABLE bit31) LAST. build427 wrote
-		 * CR2 first -> region armed with stale (zero) BASE/LIMIT. */
-		writel(0xf8400000, dbi + 0x300200 + 0x08);
-		writel(0x0, dbi + 0x300200 + 0x0c);
-		writel(0xf840ffff, dbi + 0x300200 + 0x10);
-		writel(0x01000000, dbi + 0x300200 + 0x14);
-		writel(0x0, dbi + 0x300200 + 0x18);
-		writel(0x04, dbi + 0x300200 + 0x00);
-		writel(0x80000000, dbi + 0x300200 + 0x04);
-		kirin9000c_dbi_enable(kpcie, false);
-		dmb(oshst);
-		usleep_range(100000, 110000);
-		dev_info(pci->dev, "ATU region1: CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
-			 readl(dbi + 0x300200 + 0x00),
-			 readl(dbi + 0x300200 + 0x04),
-			 readl(dbi + 0x300200 + 0x08),
-			 readl(dbi + 0x300200 + 0x10),
-			 readl(dbi + 0x300200 + 0x14));
-	}
-	/* [build428] region 0 @0x300000 = MEM window (vendor kernel ATU
-	 * dump: CR1=0x00, CR2=0x80000000, BASE=0xf8500000,
-	 * LIMIT=0xfa1fffff, TGT=0xf8500000). build416 had CFG0 values here
-	 * -> ASM1064 BAR (0xf9500000) reads all-FF (ahci reset failed). */
-	{
-		void __iomem *dbi = pci->dbi_base;
-
-		kirin9000c_dbi_enable(kpcie, true);
-		/* [build383] MEM region: BASE/LIMIT/TGT first, CR1, CR2
-		 * (ENABLE) last — same as vendor disasm + DWC order. */
-		writel(0xf8500000, dbi + 0x300000 + 0x08);
-		writel(0x0, dbi + 0x300000 + 0x0c);
-		writel(0xfa1fffff, dbi + 0x300000 + 0x10);
-		writel(0xf8500000, dbi + 0x300000 + 0x14);
-		writel(0x0, dbi + 0x300000 + 0x18);
-		writel(0x00, dbi + 0x300000 + 0x00);
-		writel(0x80000000, dbi + 0x300000 + 0x04);
-		kirin9000c_dbi_enable(kpcie, false);
-		dmb(oshst);
-		dev_info(pci->dev, "ATU region0 MEM: CR1=0x%08x CR2=0x%08x BASE=0x%08x LIMIT=0x%08x TGT=0x%08x\n",
-			 readl(dbi + 0x300000 + 0x00),
-			 readl(dbi + 0x300000 + 0x04),
-			 readl(dbi + 0x300000 + 0x08),
-			 readl(dbi + 0x300000 + 0x10),
-			 readl(dbi + 0x300000 + 0x14));
-	}
+	/* [build392] manual config/mem ATU blocks REMOVED — with framework
+	 * child_ops (dw_child_pcie_ops) the framework's dw_pcie_iatu_setup
+	 * programs the ATU from bridge windows (vendor architecture). The
+	 * hand-rolled static regions broke PCIe1's child config. */
 	/* [build384] Type1 MEM_BASE/MEM_LIMIT (0x20) — dw_pcie_setup_rc
 	 * leaves it 0 when child_ops is custom (no dw_pcie_iatu_setup), so
 	 * the RC bridge rejects CPU MEM TLPs (0xffffffff). Vendor UEFI set
@@ -1794,38 +1771,33 @@ static int kirin9000c_pcie_start_link(struct dw_pcie *pci)
 		void __iomem *dbi = pci->dbi_base;
 		u32 v = readl(dbi + 0x20);
 
-		writel((v & 0xff000000) | 0xfa1ff850,
+		writel((v & 0xff000000) | kpcie->type1_mem,
 		       dbi + 0x20);
 		dmb(oshst);
-		dev_info(pci->dev, "Type1 0x20: 0x%08x -> 0x%08x (mem_base 0xf8500000 limit 0xfa1fffff)\n",
-			 v, readl(dbi + 0x20));
+		dev_info(pci->dev, "Type1 0x20: 0x%08x -> 0x%08x (mem_base 0x%08x limit 0x%08x)\n",
+			 v, readl(dbi + 0x20), kpcie->mem_atu_base,
+			 kpcie->mem_atu_limit);
 	}
-	/* [build414] vendor-style PLAIN DBI/ATU access after PERST. Vendor
-	 * pcie_read_dbi = plain readl (no sideband); mainline sideband
-	 * reads return all-FF after PERST (build413: DBI cfg all-1 @8.06,
-	 * config all-1 @10.05 even with bit21 held). If plain DBI reads
-	 * work, re-program config ATU region 0 plain and read config. */
+	/* [build392] cold-boot PCIe1 LTSSM stalls on the first attempt
+	 * (PHY/endpoint still settling); the link trains on a later re-arm
+	 * (manual bind after boot worked). Re-arm LTSSM + poll here so the
+	 * framework's dw_pcie_wait_for_link() sees the link up. */
 	{
-		void __iomem *dbi = pci->dbi_base;
-		u32 p0 = readl(dbi);
+		int lk;
 
-		dev_info(pci->dev, "DBI plain +0x00=0x%08x\n", p0);
-		if (p0 != 0xffffffff) {
-			writel(0x04, dbi + 0x300100 + 0x00);
-			writel(0xc0080400, dbi + 0x300100 + 0x04);
-			writel(0xf8400000, dbi + 0x300100 + 0x08);
-			writel(0x0, dbi + 0x300100 + 0x0c);
-			writel(0xf8401fff, dbi + 0x300100 + 0x14);
-			writel(0x0, dbi + 0x300100 + 0x18);
-			writel(0x0, dbi + 0x300100 + 0x1c);
-			dev_info(pci->dev, "ATU plain: CR1=0x%08x CR2=0x%08x LIMIT=0x%08x\n",
-				 readl(dbi + 0x300100 + 0x00),
-				 readl(dbi + 0x300100 + 0x04),
-				 readl(dbi + 0x300100 + 0x14));
-			if (pci->pp.va_cfg0_base)
-				dev_info(pci->dev, "cfg plain bus0 dev0 off0x0 = 0x%08x\n",
-					 readl(pci->pp.va_cfg0_base));
+		for (lk = 0; lk < 20; lk++) {
+			if (dw_pcie_link_up(pci))
+				break;
+			kirin9000c_pcie_ltssm_enable(kpcie);
+			msleep(500);
 		}
+		/* [build392] endpoint needs settle time after link-up before
+		 * its BAR0 answers (MAXIO NVMe boots its firmware); probing
+		 * ~100ms after link-up failed ENODEV, a later rescan works. */
+		if (dw_pcie_link_up(pci))
+			msleep(3000);
+		dev_info(pci->dev, "start_link: link_up=%d after %d re-arms\n",
+			 dw_pcie_link_up(pci), lk);
 	}
 	return 0;
 }
@@ -1926,6 +1898,7 @@ static int kirin9000c_pcie_probe(struct platform_device *pdev)
 				     "failed to get reset\n");
 
 	platform_set_drvdata(pdev, kpcie);
+	INIT_DELAYED_WORK(&kpcie->rescan_work, kirin9000c_rescan_work);
 
 	/*
 	 * [build351] Vendor-style base maps for the official turn_on
@@ -1938,7 +1911,55 @@ static int kirin9000c_pcie_probe(struct platform_device *pdev)
 	kpcie->pll_base = ioremap(0xEE263000, 0x1000);
 	kpcie->sctrl_base = ioremap(0xFB21B000, 0x1000);
 	kpcie->pmctrl_base = ioremap(0xFFB81000, 0x1000);
-	kpcie->rc_id = 0;
+
+	/* [build392] rc-id from DTS (both nodes carry it); per-RC params
+	 * from 9000S pcie-jun.c rc_id branches. rc0 = unchanged PCIe0
+	 * constants; rc1 = PCIe1 (NVMe on pci@edc00000). */
+	if (of_property_read_u32(dev->of_node, "rc-id", &kpcie->rc_id))
+		kpcie->rc_id = 0;
+	if (kpcie->rc_id == 1) {
+		kpcie->rst_mask = 0x22f000a;	/* POR_N bit21|asyncbrg bit1|tcu bit3|tbu bit25|MCU 0xF0000 */
+		kpcie->asyncbrg_bit = 0x2;
+		kpcie->por_n_bit = 0x200000;
+		kpcie->noc_mask = 0x04000000;	/* NOC_PCIE1_POWER_MASK bit26 */
+		kpcie->noc_val = 0x400;		/* NOC_PCIE1_POWER bit10 */
+		kpcie->pciectrl_off = 0x304;
+		kpcie->refgate_reg = 0x04;
+		kpcie->phyref_bit = 0x10;
+		kpcie->iogate_bit = 0x20;
+		kpcie->hpdeb_reg = 0x00;
+		kpcie->hpdeb_val = 0xc0;
+		kpcie->tbu_phys = 0xEE180000;
+		kpcie->pll_state_off = 0x208;
+		kpcie->splt_set = true;		/* rc1 SETS DBI_EP_SPLT bit0 */
+		kpcie->cfg_atu_base = 0xea000000;
+		kpcie->cfg_atu_limit = 0xea00ffff;
+		kpcie->mem_atu_base = 0xea100000;
+		kpcie->mem_atu_limit = 0xedbfffff;
+		kpcie->mem_atu_tgt = 0xea100000;
+		kpcie->type1_mem = 0xedbfea10;
+	} else {
+		kpcie->rst_mask = 0x02e003fe;
+		kpcie->asyncbrg_bit = 0x10;
+		kpcie->por_n_bit = 0x80;
+		kpcie->noc_mask = 0x02000000;
+		kpcie->noc_val = 0x200;
+		kpcie->pciectrl_off = 0x300;
+		kpcie->refgate_reg = 0x14;
+		kpcie->phyref_bit = 0x40;
+		kpcie->iogate_bit = 0x80;
+		kpcie->hpdeb_reg = 0x10;
+		kpcie->hpdeb_val = 0x6;
+		kpcie->tbu_phys = 0xEE080000;
+		kpcie->pll_state_off = 0x204;
+		kpcie->splt_set = false;
+		kpcie->cfg_atu_base = 0xf8400000;
+		kpcie->cfg_atu_limit = 0xf840ffff;
+		kpcie->mem_atu_base = 0xf8500000;
+		kpcie->mem_atu_limit = 0xfa1fffff;
+		kpcie->mem_atu_tgt = 0xf8500000;
+		kpcie->type1_mem = 0xfa1ff850;
+	}
 	if (!kpcie->crg_base || !kpcie->pll_base || !kpcie->sctrl_base ||
 	    !kpcie->pmctrl_base) {
 		dev_err(dev, "failed to ioremap vendor bases\n");
@@ -1980,7 +2001,15 @@ static int kirin9000c_pcie_probe(struct platform_device *pdev)
 	else
 		dev_warn(dev, "MSI irq index 1 unavailable (%d)\n", ret);
 
-	return dw_pcie_host_init(&pci->pp);
+	/* [build392] PCIe1 PHY not ready at cold boot -> link never trains
+	 * on the first attempt, but a later re-probe works. Convert the
+	 * framework's link-up timeout into EPROBE_DEFER so the driver core
+	 * retries automatically once the PHY has settled (same effect as a
+	 * manual bind). */
+	ret = dw_pcie_host_init(&pci->pp);
+	if (ret == -ETIMEDOUT)
+		return -EPROBE_DEFER;
+	return ret;
 }
 
 static void kirin9000c_pcie_remove(struct platform_device *pdev)
